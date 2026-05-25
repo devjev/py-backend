@@ -1,0 +1,18 @@
+{
+  "include": ["src", "tests"],
+  "exclude": ["**/__pycache__", ".venv"],
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.13",
+  "typeCheckingMode": "strict",
+  "reportMissingTypeStubs": "none",
+  "reportUnknownMemberType": "none",
+  "reportUnknownVariableType": "none",
+  "reportUnknownArgumentType": "none",
+  "reportUnknownParameterType": "warning",
+  "reportUnknownLambdaType": "none",
+  "reportUntypedFunctionDecorator": "none",
+  "reportAttributeAccessIssue": "none",
+  "reportUnusedFunction": "none",
+  "reportPrivateUsage": "none"
+}
