@@ -12,7 +12,7 @@ The ``build_api_router`` indirection (rather than mounting routers in
 
 from fastapi import APIRouter
 
-from . import auth, health, items
+from . import auth, events, health, items
 
 __all__ = ["build_api_router"]
 
@@ -26,4 +26,5 @@ def build_api_router() -> APIRouter:
     router.include_router(health.router, tags=["health"])
     router.include_router(auth.router, prefix="/auth", tags=["auth"])
     router.include_router(items.router, prefix="/items", tags=["items"])
+    router.include_router(events.router, prefix="/events", tags=["events"])
     return router

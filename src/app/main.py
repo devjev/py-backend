@@ -56,6 +56,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import build_api_router
 from app.config import get_settings
+from app.data.pubsub import get_broker
 from app.errors import register_exception_handlers
 from app.logging import configure_logging, get_logger
 from app.mcp.server import build_mcp_server
@@ -89,6 +90,13 @@ def create_app() -> FastAPI:
             # streamable-http manager. Skipping this is the #1 cause of
             # mysterious 500s on /mcp.
             await stack.enter_async_context(mcp_app.lifespan(app))
+            # The SSE broker holds a dedicated asyncpg LISTEN connection
+            # for the lifetime of the process. Started here so it's ready
+            # before the first /events request lands; stopped on shutdown
+            # via push_async_callback so it runs even on exception.
+            broker = get_broker()
+            await broker.start()
+            stack.push_async_callback(broker.stop)
             try:
                 yield
             finally:

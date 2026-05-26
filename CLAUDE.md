@@ -497,6 +497,62 @@ What NOT to log:
 
 ---
 
+## 11.5 Event stream (SSE)
+
+One endpoint, `GET /events`, streams `event_log` rows to authenticated
+clients as Server-Sent Events. The whole feature is the composition of
+three primitives the repo already had:
+
+1. **UUIDv7 `event_id`** in `event_log` — time-sortable, so it doubles as
+   the SSE `Last-Event-ID` cursor.
+2. **`@versioned` audit log** — every user-mutable write produces a row
+   in `event_log` with the right `actor_id`, `entity_type`, `entity_id`.
+3. **Postgres `LISTEN/NOTIFY`** — `pg_notify('event_log', event_id)` is
+   emitted from the `@versioned` listener after each `event_log` insert.
+   A single connection per process subscribes; fan-out is in-memory.
+
+Two scopes, selectable per request:
+
+- `?scope=mine` (default) — events I caused (`actor_id == me`).
+- `?scope=owned` — events on resources I own. Driven by an ownership
+  predicate registry in `app/services/events.py`. **When you add a new
+  `@versioned` resource, register its ownership predicate there** or
+  events on it will be invisible under `?scope=owned`.
+
+Resumption: clients send `Last-Event-ID: <uuid>` (browser `EventSource`
+sets this automatically on reconnect) or `?last_event_id=<uuid>` (for
+curl / SDKs). The server queries `event_log WHERE event_id > <last>`,
+yields that replay batch, then attaches to the live tail. The
+buffer-then-replay-then-tail ordering in `app/api/events.py` makes the
+transition race-free: notifications that arrive during the replay query
+are held in the broker queue and delivered after replay, deduped by id.
+
+Why bespoke auth in the SSE route (instead of `CurrentUserDep`):
+`CurrentUserDep` holds a DB session open until the FastAPI cleanup runs,
+which for a streaming response is *after the stream ends* — that's one
+pinned pool connection per subscriber. The SSE route resolves the user
+inside its own `session_scope()`, closes that session, then runs the
+generator with fresh short-lived sessions per query.
+
+The legacy **MCP+SSE transport** is deliberately NOT added. MCP's own
+transport story is `transport="http"` (Streamable-HTTP), which this repo
+already uses at `/mcp`. The MCP+SSE transport is deprecated; don't
+revive it. SSE here is purely a REST-side feature.
+
+When modifying:
+
+- Adding fields to the SSE payload: update `EventOut` in
+  `app/services/events.py`. The router serializes via
+  `model_dump_json()`; no change needed there.
+- Adding a new scope: extend the `Scope` literal and the `_scope_filter`
+  switch in `app/services/events.py`. The router consumes whatever
+  literal values the service exposes.
+- Tests: SSE tests need real commits (LISTEN/NOTIFY is a no-op on
+  rolled-back transactions). Use the `committed_client` fixture in
+  `tests/conftest.py`, not the default `client` fixture.
+
+---
+
 ## 12. Errors
 
 All errors flow through `app.errors.AppError` subclasses. The handler in
@@ -596,6 +652,6 @@ canonical answer.
 - Bulk endpoints.
 - Multi-tenancy / row-level security.
 - Email / SMS side-effects.
-- WebSockets / SSE.
+- WebSockets.
 
 If you need any of these, propose the design in a PR description first.

@@ -270,3 +270,173 @@ async def authed_client(client: AsyncClient, auth_payload: dict[str, Any]) -> As
     access = resp.json()["access"]
     client.headers["authorization"] = f"Bearer {access}"
     return client
+
+
+# ---------------------------------------------------------------------------
+# SSE-specific test infrastructure.
+#
+# The default ``client`` fixture wraps every write in an outer transaction
+# that is rolled back on teardown. That's load-bearing for isolation, but
+# it means writes never actually commit — and Postgres' ``NOTIFY`` only
+# fires at commit. So SSE tests (which exercise LISTEN/NOTIFY end-to-end)
+# need a session that really commits.
+#
+# Additionally, httpx's ``ASGITransport`` buffers the full response body
+# before returning — incompatible with infinite SSE streams. So we spin
+# up an actual ``uvicorn`` server on a random port and connect over real
+# HTTP. The cost (one TCP listener per test) is worth it; SSE testing
+# *needs* a real streaming transport to be honest.
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def committed_client(database_url: str) -> AsyncIterator[AsyncClient]:
+    """HTTP client whose sessions commit, talking to a real local uvicorn.
+
+    Why this exists
+    ---------------
+    Two reasons SSE tests can't reuse the default ``client`` fixture:
+
+    1. LISTEN/NOTIFY only fires at COMMIT. The default fixture's per-test
+       transaction is rolled back, so subscribers would see nothing.
+    2. ``ASGITransport`` accumulates the response body and only releases
+       it after the ASGI app finishes — fatal for long-running SSE
+       generators. A real uvicorn server streams body chunks as they're
+       sent.
+
+    Cleanup is by ``TRUNCATE`` of every table the SSE feature touches,
+    rather than the outer rollback that the other fixtures rely on.
+
+    Side effects
+    ------------
+    * Spins up a ``uvicorn`` server on a random localhost port for the
+      duration of the test. The server runs the FastAPI lifespan, which
+      starts/stops the ``EventBroker``.
+    * Patches ``app.data.database._session_factory`` and ``_engine`` so
+      both DI-driven and ``session_scope()``-driven code paths use the
+      test DB. A *fresh* engine is built per test (with ``NullPool``) —
+      sharing a session-scoped engine across tests caused poisoned
+      connections after SSE cancellations.
+    """
+    import socket
+
+    import uvicorn
+    from sqlalchemy import text
+    from sqlalchemy.pool import NullPool
+    from sse_starlette.sse import AppStatus
+
+    from app import deps
+    from app.data import database as db_module
+    from app.data.pubsub import reset_broker_for_tests
+    from app.main import create_app
+
+    # sse-starlette installs process-wide hooks that propagate uvicorn
+    # shutdown signals into a global ``AppStatus.should_exit`` flag and a
+    # poller that introspects ``signal.getsignal(SIGTERM).__self__``. Across
+    # multiple uvicorn instances in the same process (one per test), this
+    # state machine ends up firing shutdown for *new* servers because the
+    # poller still finds a prior server's ``should_exit=True``. Disabling
+    # automatic graceful drain takes both hooks out of the picture — our
+    # tests don't need the production-grade SIGTERM behaviour.
+    AppStatus.should_exit = False
+    AppStatus.disable_automatic_graceful_drain()
+
+    # Fresh per-test engine. NullPool: each checkout opens a new connection,
+    # avoids carrying over half-cancelled connections from a prior test's
+    # SSE teardown.
+    test_engine = create_async_engine(database_url, future=True, poolclass=NullPool)
+    real_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=test_engine,
+        expire_on_commit=False,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    async def _override_session() -> AsyncIterator[AsyncSession]:
+        async with real_factory() as s:
+            try:
+                yield s
+                await s.commit()
+            except Exception:
+                await s.rollback()
+                raise
+
+    original_factory = db_module._session_factory
+    original_engine = db_module._engine
+    db_module._session_factory = real_factory
+    db_module._engine = test_engine
+
+    # The broker singleton may carry leftover state from a previous test
+    # that did not run its full teardown — reset so the lifespan starts
+    # a fresh one.
+    reset_broker_for_tests()
+
+    app = create_app()
+    app.dependency_overrides[deps._session_dep] = _override_session
+
+    # Pick a free port. The bind-then-close gives us a port that's almost
+    # certainly free in the next millisecond; uvicorn re-binds it.
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        loop="asyncio",
+        lifespan="on",
+        access_log=False,
+    )
+    server = uvicorn.Server(config)
+    server_task = asyncio.create_task(server.serve())
+
+    # Wait for the server to become ready. uvicorn flips ``server.started``
+    # to True once the listening socket is bound and the lifespan is up.
+    for _ in range(200):
+        if server.started:
+            break
+        await asyncio.sleep(0.025)
+    else:
+        server.should_exit = True
+        await server_task
+        raise RuntimeError("uvicorn test server failed to start in time")
+
+    try:
+        async with AsyncClient(base_url=f"http://127.0.0.1:{port}") as c:
+            yield c
+    finally:
+        server.should_exit = True
+        # Give the server a moment to shut down its tasks; if it's stuck
+        # on a slow SSE generator the task will be cancelled by uvicorn.
+        try:
+            await asyncio.wait_for(server_task, timeout=5.0)
+        except TimeoutError:
+            server_task.cancel()
+        reset_broker_for_tests()
+        db_module._session_factory = original_factory
+        db_module._engine = original_engine
+        # Wipe rows created during the test. Order: dependent tables first.
+        # ``RESTART IDENTITY`` is irrelevant here (we don't use serial
+        # columns) but ``CASCADE`` is harmless safety.
+        async with test_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "TRUNCATE TABLE event_log, item_version, item, user_account "
+                    "RESTART IDENTITY CASCADE"
+                )
+            )
+        await test_engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def committed_authed_client(
+    committed_client: AsyncClient, auth_payload: dict[str, Any]
+) -> AsyncClient:
+    """``committed_client`` pre-loaded with a bearer token for the default user."""
+    resp = await committed_client.post("/auth/register", json=auth_payload)
+    assert resp.status_code == 201, resp.text
+    access = resp.json()["access"]
+    committed_client.headers["authorization"] = f"Bearer {access}"
+    return committed_client

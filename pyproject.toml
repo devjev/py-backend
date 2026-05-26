@@ -17,6 +17,7 @@ dependencies = [
     "structlog>=24.4",
     "uuid6>=2024.7.10",
     "fastmcp>=2.0",
+    "sse-starlette>=2.1",
 ]
 
 [dependency-groups]

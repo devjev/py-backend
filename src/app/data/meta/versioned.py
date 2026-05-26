@@ -62,7 +62,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Boolean, Column, DateTime, Table, event
+from sqlalchemy import Boolean, Column, DateTime, Table, event, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlmodel import SQLModel
 
@@ -196,9 +196,10 @@ def versioned(cls: type[SQLModel]) -> type[SQLModel]:
         connection.execute(version_table.insert().values(**version_data))
 
         event_log_table = EventLog.__table__
+        event_log_id = new_id()
         connection.execute(
             event_log_table.insert().values(
-                event_id=new_id(),
+                event_id=event_log_id,
                 entity_type=table_name,
                 entity_id=target.entity_id,
                 version_id=version_id,
@@ -207,6 +208,16 @@ def versioned(cls: type[SQLModel]) -> type[SQLModel]:
                 actor_id=actor_id,
                 recorded_at=now,
             )
+        )
+
+        # Announce the new event_log row to any SSE subscribers (see
+        # app/data/pubsub.py). NOTIFY is delivered at COMMIT, so a rolled
+        # back transaction never produces a phantom event. We pass the
+        # event_id only — subscribers reload the full row to evaluate
+        # their per-subscriber visibility filter.
+        connection.execute(
+            text("SELECT pg_notify('event_log', :payload)"),
+            {"payload": str(event_log_id)},
         )
 
     def _close_previous_version(connection: Any, target: Any) -> None:
